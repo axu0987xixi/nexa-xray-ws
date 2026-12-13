@@ -10,12 +10,12 @@ if [ -z "${UUID:-}" ]; then
   exit 1
 fi
 
-# --- Xray config: VLESS over XHTTP, loopback only ---
+# --- Xray config: VLESS over XHTTP + WebSocket, loopback only ---
 # TLS is terminated by NexaCloud at the public HTTPS domain, so the
-# container itself speaks plain HTTP on $PORT. XHTTP packet-up is
-# used instead of WebSocket: the platform edge (Cloudflare + Caddy)
-# let plain requests through to Xray but WebSocket upgrades hung
-# with no 101 response, while packet-up is ordinary HTTP POST/GET.
+# container itself speaks plain HTTP on $PORT. Dual transport:
+# XHTTP packet-up on ${WS_PATH} (10000) is ordinary HTTP POST/GET
+# and passes the platform edge (Cloudflare + Caddy), where WS
+# upgrades hung; WS on ${WS_PATH}-ws (10001) serves WS-only clients.
 cat > /tmp/xray.json <<EOF
 {
   "log": { "loglevel": "warning" },
@@ -31,6 +31,19 @@ cat > /tmp/xray.json <<EOF
       "streamSettings": {
         "network": "xhttp",
         "xhttpSettings": { "path": "${WS_PATH}", "mode": "packet-up" }
+      }
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 10001,
+      "protocol": "vless",
+      "settings": {
+        "clients": [ { "id": "${UUID}" } ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "ws",
+        "wsSettings": { "path": "${WS_PATH}-ws" }
       }
     }
   ],
@@ -72,6 +85,20 @@ http {
     # stable origin regardless of the $PORT the platform injects.
     listen 127.0.0.1:18080;
     server_name _;
+
+    # Exact match: ${WS_PATH}-ws also starts with the XHTTP prefix
+    # ${WS_PATH}, so "=" makes nginx prefer this block for WS.
+    location = ${WS_PATH}-ws {
+      proxy_pass http://127.0.0.1:10001;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade \$http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host \$host;
+      proxy_set_header X-Real-IP \$remote_addr;
+      proxy_buffering off;
+      proxy_read_timeout 86400s;
+      proxy_send_timeout 86400s;
+    }
 
     # Prefix match: XHTTP requests go to ${WS_PATH} and sub-paths.
     location ${WS_PATH} {
